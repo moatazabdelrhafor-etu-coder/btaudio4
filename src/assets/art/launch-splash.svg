@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="title">
+  <title id="title">BTAudio4</title>
+  <rect width="1920" height="1080" fill="#09090b"/>
+  <rect x="852" y="326" width="216" height="216" rx="32" fill="#111113" stroke="#3f3f46" stroke-width="2"/>
+  <path fill="#fafafa" transform="translate(882 356) scale(6.5)" d="M11 2h5L7 13h5v4H2v-4z M15 10l4-4v7h3v4h-3v5h-4z"/>
+  <text x="960" y="639" text-anchor="middle" font-family="Inter" font-size="64" font-weight="650" fill="#fafafa">BTAudio4</text>
+  <text x="960" y="694" text-anchor="middle" font-family="Inter" font-size="30" fill="#a4a4ab">PS4 game audio on your wireless headphones</text>
+</svg>

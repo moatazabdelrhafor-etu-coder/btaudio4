@@ -1,0 +1,6 @@
+/build/
+/install_backups/
+__pycache__/
+*.pyc
+server/data/
+server/btaudio4-server*

@@ -1,0 +1,151 @@
+name: Build (Linux)
+
+# Linux twin of the Windows workflow in build.yml, plus:
+#   - runs the SBC decoder bit-exactness gate before any build
+#   - builds the Step-2/Step-3 sink payloads (tools/build/sink.sh)
+#   - verifies _start sits at bin offset 0 (GoldHEN BinLoader contract)
+# Triggered on every push (any branch), so exp-a2dp-sink builds directly.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache PS4 toolchain (OpenOrbis + .NET + OpenSSL 1.1)
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchain
+          key: ps4-toolchain-v1
+
+      - name: System toolchain (clang / ld.lld / llvm-strip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          # common.sh wants the unversioned names on PATH
+          for t in clang ld.lld llvm-strip; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              src="$(ls /usr/bin/${t}-* 2>/dev/null | sort -V | tail -1)"
+              if [ -n "$src" ]; then sudo ln -sf "$src" "/usr/bin/$t"; fi
+            fi
+          done
+          clang --version | head -1
+          ld.lld --version | head -1
+          llvm-strip --version | head -1
+
+      - name: Python deps (pillow + resvg for asset generation)
+        run: |
+          python3 -m venv "$GITHUB_WORKSPACE/.venv"
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          "$GITHUB_WORKSPACE/.venv/bin/pip" install --quiet pillow resvg-py==0.5.0
+
+      # Gate: SBC decoder must stay bit-exact vs BlueZ libsbc-1.5
+      # (1024 configurations + negative tests) before anything is built.
+      - name: SBC decoder validation (bit-exact vs libsbc)
+        run: bash tools/sink/build_and_test.sh
+
+      - name: Build baseline payload
+        run: bash ./tools/build/payload.sh
+
+      - name: Build sink test + sink probe payloads
+        run: bash ./tools/build/sink.sh
+
+      - name: Verify entry point at bin offset 0 + checksums
+        run: |
+          python3 - <<'EOF'
+          import struct, pathlib, sys
+          ok = True
+          for binp in sorted(pathlib.Path('build').glob('BTAudio4-*.bin')):
+              elfp = binp.with_suffix('.elf')
+              elf, binf = elfp.read_bytes(), binp.read_bytes()
+              if elf[:4] != b'\x7fELF':
+                  print(f'{binp.name}: NOT an ELF wrapper'); ok = False; continue
+              entry = struct.unpack_from('<Q', elf, 0x18)[0]
+              phoff = struct.unpack_from('<Q', elf, 0x20)[0]
+              phentsz, phnum = struct.unpack_from('<HH', elf, 0x36)
+              seg0 = None
+              for i in range(phnum):
+                  p = phoff + i * phentsz
+                  if struct.unpack_from('<I', elf, p)[0] == 1:
+                      poff, pvaddr = struct.unpack_from('<QQ', elf, p + 8)
+                      if pvaddr == 0:
+                          seg0 = poff
+                          break
+              good = entry == 0 and seg0 is not None and binf[:32] == elf[seg0:seg0 + 32]
+              print(f'{binp.name}: entry=0x{entry:x} _start-at-0={"OK" if good else "FAIL"} size={len(binf)}')
+              ok = ok and good
+          sys.exit(0 if ok else 1)
+          EOF
+          sha256sum build/BTAudio4-*.bin build/BTAudio4-*.elf | tee SHA256SUMS
+
+      - name: Install pkg dependencies (OpenOrbis, .NET, OpenSSL 1.1)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/toolchain"
+          # OpenSSL 1.1 (PkgTool.Core/create-gp4 crypto aborts without it)
+          if [ ! -f "$HOME/toolchain/openssl11-deb/usr/lib/x86_64-linux-gnu/libssl.so.1.1" ]; then
+            curl -fsSL --retry 3 -o /tmp/libssl1.1.deb \
+              http://archive.debian.org/debian/pool/main/o/openssl/libssl1.1_1.1.1w-0+deb11u1_amd64.deb
+            mkdir -p "$HOME/toolchain/openssl11-deb"
+            dpkg-deb -x /tmp/libssl1.1.deb "$HOME/toolchain/openssl11-deb"
+          fi
+          # .NET 8 runtime (PkgTool.Core rolls forward onto it)
+          if [ ! -x "$HOME/toolchain/dotnet/dotnet" ]; then
+            curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+            bash /tmp/dotnet-install.sh --channel 8.0 --runtime dotnet --install-dir "$HOME/toolchain/dotnet"
+          fi
+          # OpenOrbis PS4 toolchain v0.5.4 (151 MB, sha256 pinned)
+          if [ ! -f "$HOME/toolchain/OpenOrbis/PS4Toolchain/link.x" ]; then
+            curl -fsSL --retry 3 -o /tmp/openorbis.tar.gz \
+              https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+            echo "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  /tmp/openorbis.tar.gz" | sha256sum -c -
+            tar -xzf /tmp/openorbis.tar.gz -C "$HOME/toolchain"
+          fi
+
+      - name: Build GoldHEN package (Title ID BTSK00001)
+        run: |
+          export DOTNET_ROOT="$HOME/toolchain/dotnet"
+          export PATH="$DOTNET_ROOT:$PATH"
+          export LD_LIBRARY_PATH="$HOME/toolchain/openssl11-deb/usr/lib/x86_64-linux-gnu"
+          export OO_PS4_TOOLCHAIN="$HOME/toolchain/OpenOrbis/PS4Toolchain"
+          bash ./tools/build/pkg.sh
+          sha256sum build/BTAudio4-*.pkg | tee -a SHA256SUMS
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BTAudio4-linux-${{ github.sha }}
+          path: |
+            build/BTAudio4-*.bin
+            build/BTAudio4-*.elf
+            build/BTAudio4-*.pkg
+            SHA256SUMS
+          if-no-files-found: error
+
+      # Coexists with the Windows workflow's softprops release: if the release
+      # already exists (or the other job created it), upload/replace instead.
+      - name: Attach to GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              build/BTAudio4-*.bin build/BTAudio4-*.elf build/BTAudio4-*.pkg SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              build/BTAudio4-*.bin build/BTAudio4-*.elf build/BTAudio4-*.pkg SHA256SUMS \
+              --generate-notes --title "$GITHUB_REF_NAME"
+          fi
